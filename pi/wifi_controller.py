@@ -262,28 +262,157 @@ def _flush_addr(iface: str = None):
         pass
 
 
-def _enable_nat():
-    """Bridge the wlan0 AP to the LAN/internet via NAT masquerade on eth0.
+# ---------------------------------------------------------------------------
+# AP client egress (#76)
+# ---------------------------------------------------------------------------
+#
+# Every rule the bench adds for AP clients lives in two chains of its own,
+# hooked at the top of FORWARD and POSTROUTING. Switching egress on or off
+# rewrites those two chains and nothing else, so rules cannot pile up across
+# starts, and stopping the AP really does stop the forwarding.
+#
+#   off (the default, and after every ap_stop):
+#       nothing is forwarded to or from the AP interface.
+#   on (ap_start internet=True, sniffer_start):
+#       AP clients reach public addresses through NAT on the uplink, and are
+#       refused every private, shared, link-local, loopback, multicast and
+#       reserved destination: the bench's own LAN above all. A DUT is
+#       untrusted firmware by definition, and anyone who knows the AP
+#       password is an AP client too.
+#
+# Traffic between an AP client and the Pi itself (DHCP, DNS, UDP logs, the
+# MQTT test broker, the portal) is INPUT/OUTPUT, not FORWARD, and is not
+# affected.
 
-    Lets AP clients (e.g. a provisioned DUT on 192.168.4.x) reach the Pi's
-    own LAN (192.168.0.x) and the internet. Rules are added idempotently.
-    """
-    subprocess.run(["sysctl", "-w", "net.ipv4.ip_forward=1"],
+UPLINK_IF = os.environ.get("WIFI_UPLINK_IF", "eth0")
+_FWD_CHAIN = "TESTBENCH-FWD"
+_NAT_CHAIN = "TESTBENCH-NAT"
+_BLOCKED_DESTINATIONS = (
+    "0.0.0.0/8",        # "this network"
+    "10.0.0.0/8",       # RFC 1918
+    "100.64.0.0/10",    # shared address space: CGNAT, many VPNs
+    "127.0.0.0/8",      # loopback
+    "169.254.0.0/16",   # link-local
+    "172.16.0.0/12",    # RFC 1918
+    "192.0.0.0/24",     # IETF protocol assignments
+    "192.168.0.0/16",   # RFC 1918
+    "198.18.0.0/15",    # benchmarking
+    "224.0.0.0/4",      # multicast
+    "240.0.0.0/4",      # reserved, and limited broadcast
+)
+# What earlier versions appended straight to FORWARD and POSTROUTING. ap_stop
+# never removed them and sniffer_start added them again on every start.
+_LEGACY_RULES = (
+    ("nat", "POSTROUTING", ["-o", "eth0", "-j", "MASQUERADE"]),
+    ("filter", "FORWARD", ["-i", WLAN_IF, "-o", "eth0", "-j", "ACCEPT"]),
+    ("filter", "FORWARD", ["-i", "eth0", "-o", WLAN_IF, "-m", "state",
+                           "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"]),
+)
+
+_egress_on = False
+_forward_enabled_by_bench = False
+
+
+def _ipt(*args) -> int:
+    """Run iptables; return its exit status (127 when it could not run)."""
+    try:
+        return subprocess.run(["iptables", *args], capture_output=True,
+                              check=False, timeout=10).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 127
+
+
+def _ip_forward() -> str:
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _set_ip_forward(value: str) -> None:
+    subprocess.run(["sysctl", "-w", f"net.ipv4.ip_forward={value}"],
                    capture_output=True, check=False)
-    # (table, chain, rule-args) — added only if not already present (-C).
-    rules = [
-        ("nat", "POSTROUTING", ["-o", "eth0", "-j", "MASQUERADE"]),
-        ("filter", "FORWARD", ["-i", WLAN_IF, "-o", "eth0", "-j", "ACCEPT"]),
-        ("filter", "FORWARD", ["-i", "eth0", "-o", WLAN_IF, "-m", "state",
-                               "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"]),
-    ]
-    for table, chain, args in rules:
-        base = ["iptables", "-t", table]
-        exists = subprocess.run(base + ["-C", chain] + args,
-                                capture_output=True, check=False).returncode == 0
-        if not exists:
-            subprocess.run(base + ["-A", chain] + args,
-                           capture_output=True, check=False)
+
+
+def _egress_rules(on: bool):
+    """(FORWARD chain rules, POSTROUTING chain rules) for an egress state."""
+    drop_ap = [["-i", WLAN_IF, "-j", "DROP"], ["-o", WLAN_IF, "-j", "DROP"]]
+    if not on:
+        return drop_ap, []
+    fwd = [["-i", WLAN_IF, "-d", net, "-j", "DROP"]
+           for net in _BLOCKED_DESTINATIONS]
+    fwd += [
+        ["-i", WLAN_IF, "-o", UPLINK_IF, "-j", "ACCEPT"],
+        ["-i", UPLINK_IF, "-o", WLAN_IF, "-m", "conntrack",
+         "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+    ] + drop_ap
+    nat = [["-s", AP_SUBNET, "-o", UPLINK_IF, "-j", "MASQUERADE"]]
+    return fwd, nat
+
+
+def _ensure_chain(table: str, chain: str, hook: str) -> bool:
+    """Create `chain` if needed and jump to it from the top of `hook`."""
+    _ipt("-t", table, "-N", chain)          # fails harmlessly when it exists
+    if _ipt("-t", table, "-C", hook, "-j", chain) == 0:
+        return True
+    return _ipt("-t", table, "-I", hook, "1", "-j", chain) == 0
+
+
+def _replace_chain(table: str, chain: str, rules: list) -> bool:
+    """Make `chain` hold exactly `rules`, never passing through an empty chain.
+
+    The new rules go in at the top first, then whatever follows them is
+    deleted. Flushing first would leave a moment in which the chain matched
+    nothing and AP traffic fell through to the rest of FORWARD.
+    """
+    ok = True
+    for i, rule in enumerate(rules, start=1):
+        ok = _ipt("-t", table, "-I", chain, str(i), *rule) == 0 and ok
+    while _ipt("-t", table, "-D", chain, str(len(rules) + 1)) == 0:
+        pass
+    return ok
+
+
+def _set_egress(on: bool) -> None:
+    """Switch AP client egress on or off. Raises if it cannot be turned on."""
+    global _egress_on, _forward_enabled_by_bench
+    fwd, nat = _egress_rules(on)
+    ok = (_ensure_chain("filter", _FWD_CHAIN, "FORWARD")
+          and _ensure_chain("nat", _NAT_CHAIN, "POSTROUTING"))
+    if on:
+        # Filter rules before forwarding: nothing is forwarded until the LAN
+        # block is in place.
+        ok = (ok and _replace_chain("nat", _NAT_CHAIN, nat)
+              and _replace_chain("filter", _FWD_CHAIN, fwd))
+        if not ok:
+            _set_egress(False)
+            raise RuntimeError("could not install the AP egress rules "
+                               "(iptables); internet access stays off")
+        if _ip_forward() == "0":
+            _set_ip_forward("1")
+            _forward_enabled_by_bench = True
+    else:
+        fwd_ok = _replace_chain("filter", _FWD_CHAIN, fwd)   # block first
+        nat_ok = _replace_chain("nat", _NAT_CHAIN, nat)
+        if not (ok and fwd_ok and nat_ok):
+            logger.warning("AP egress: could not fully reset the iptables rules")
+        if _forward_enabled_by_bench:
+            _set_ip_forward("0")
+            _forward_enabled_by_bench = False
+    _egress_on = on
+
+
+def egress_reset():
+    """Put AP client egress in its default state, off. Call once at start-up.
+
+    Also removes the rules earlier versions appended directly to FORWARD and
+    POSTROUTING, so a bench upgraded in place does not keep forwarding.
+    """
+    for table, chain, rule in _LEGACY_RULES:
+        while _ipt("-t", table, "-D", chain, *rule) == 0:
+            pass
+    _set_egress(False)
 
 
 def ap_start(ssid, password="", channel=6, dns_logging=False, internet=False):
@@ -291,8 +420,8 @@ def ap_start(ssid, password="", channel=6, dns_logging=False, internet=False):
 
     If dns_logging=True, dnsmasq is configured with DNS forwarding
     (8.8.8.8/8.8.4.4) and query logging for the sniffer.
-    If internet=True, DNS forwarding is enabled and wlan0 is NAT-bridged to
-    eth0 so AP clients reach the LAN/internet.
+    If internet=True, DNS forwarding is enabled and AP clients reach the
+    internet through NAT on the uplink, never the bench's LAN (#76).
     """
     global _ap_active, _ap_ssid, _ap_password, _ap_channel
     global _ap_hostapd_proc, _ap_dnsmasq_proc
@@ -438,7 +567,12 @@ def ap_start(ssid, password="", channel=6, dns_logging=False, internet=False):
             raise RuntimeError(f"dnsmasq failed to start: {_tail(DNSMASQ_LOG)}")
 
         if internet:
-            _enable_nat()
+            try:
+                _set_egress(True)
+            except RuntimeError:
+                _kill_proc(_ap_dnsmasq_proc)
+                _kill_proc(_ap_hostapd_proc)
+                raise
 
         _ap_active = True
         _start_hostapd_watcher()
@@ -473,6 +607,9 @@ def _ap_stop_unlocked():
     _ap_channel = 0
     _stations.clear()
 
+    if _egress_on:
+        _set_egress(False)
+
     _flush_addr()
     logger.info("AP stopped")
 
@@ -485,6 +622,7 @@ def ap_status():
             "ssid": _ap_ssid if _ap_active else "",
             "channel": _ap_channel if _ap_active else 0,
             "stations": list(_stations.values()) if _ap_active else [],
+            "internet": _egress_on,
         }
 
 
@@ -1020,17 +1158,14 @@ def sniffer_start(ssid, password="", channel=6):
     # Start AP with DNS logging enabled
     ap_start(ssid, password, channel, dns_logging=True)
 
-    # Enable IP forwarding
-    _run(["sysctl", "-w", "net.ipv4.ip_forward=1"], check=False)
-
-    # Add NAT masquerade on eth0
-    _run(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "eth0",
-          "-j", "MASQUERADE"], check=False)
-    _run(["iptables", "-A", "FORWARD", "-i", WLAN_IF, "-o", "eth0",
-          "-j", "ACCEPT"], check=False)
-    _run(["iptables", "-A", "FORWARD", "-i", "eth0", "-o", WLAN_IF,
-          "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
-         check=False)
+    # Internet egress through the same chains as ap_start(internet=True):
+    # the DUT reaches the internet, never the bench's LAN (#76).
+    try:
+        with _lock:
+            _set_egress(True)
+    except RuntimeError:
+        ap_stop()
+        raise
 
     # Start sniffer capture threads
     dns_log = os.path.join(WORK_DIR, "dns.log")
@@ -1049,19 +1184,7 @@ def sniffer_stop():
     # Stop sniffer threads
     sniffer.stop()
 
-    # Remove NAT rules
-    _run(["iptables", "-t", "nat", "-D", "POSTROUTING", "-o", "eth0",
-          "-j", "MASQUERADE"], check=False)
-    _run(["iptables", "-D", "FORWARD", "-i", WLAN_IF, "-o", "eth0",
-          "-j", "ACCEPT"], check=False)
-    _run(["iptables", "-D", "FORWARD", "-i", "eth0", "-o", WLAN_IF,
-          "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
-         check=False)
-
-    # Disable IP forwarding
-    _run(["sysctl", "-w", "net.ipv4.ip_forward=0"], check=False)
-
-    # Stop AP
+    # Stop AP; this also switches egress off
     ap_stop()
 
     _sniffer_active = False

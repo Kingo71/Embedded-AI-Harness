@@ -6024,6 +6024,13 @@ def main():
     # Load debug probe configuration from global config
     debug_controller.load_probes(_global_config.get("debug_probes", []))
 
+    # AP client egress starts off, whatever an earlier run left behind (#76)
+    try:
+        wifi_controller.egress_reset()
+    except Exception as e:
+        print(f"[portal] WARNING: could not reset AP egress rules: {e}",
+              flush=True)
+
     # Start UDP log receiver and discovery beacon
     start_udp_log()
     start_beacon()
