@@ -2685,6 +2685,17 @@ def _do_enter_portal(portal_ssid: str, wifi_ssid: str, wifi_password: str,
         log_activity(f"Failed to start AP '{wifi_ssid}': {e}", "error")
 
 
+def _wifi_password(body: dict) -> str:
+    """The WiFi password from a /api/wifi/* request body.
+
+    These handlers read "pass", but the FSD, the README and the MCP tool all
+    send "password". The unknown field was silently ignored, so a documented
+    ap_start call started an *open* AP and still answered ok (#82). Accept
+    both; "pass" wins when both are present.
+    """
+    return body.get("pass") or body.get("password") or ""
+
+
 # ---------------------------------------------------------------------------
 # HTTP Handler
 # ---------------------------------------------------------------------------
@@ -3308,7 +3319,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "mode must be 'wifi-testing' or 'serial-interface'"}, 400)
             return
         ssid = body.get("ssid", "")
-        password = body.get("pass", "")
+        password = _wifi_password(body)
         try:
             result = wifi_controller.set_mode(mode, ssid, password)
             self._send_json({"ok": True, **result})
@@ -3324,7 +3335,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not ssid:
             self._send_json({"ok": False, "error": "missing ssid"}, 400)
             return
-        password = body.get("pass", "")
+        password = _wifi_password(body)
         channel = body.get("channel", 6)
         internet = bool(body.get("internet", False))
         try:
@@ -3353,7 +3364,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not ssid:
             self._send_json({"ok": False, "error": "missing ssid"}, 400)
             return
-        password = body.get("pass", "")
+        password = _wifi_password(body)
         timeout = body.get("timeout", 15)
         log_activity(f"WiFi STA joining '{ssid}'...", "step")
         try:
